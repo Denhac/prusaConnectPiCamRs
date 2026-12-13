@@ -18,6 +18,7 @@ use super::h264::AccessUnits;
 use super::jpeg::Splitter;
 use super::{FrameSource, Paused, Still};
 use crate::config::RpicamConfig;
+use crate::status::CameraState;
 
 /// Frames skipped after rpicam-vid starts, while auto exposure and white balance settle.
 const SETTLE_FRAMES: u64 = 3;
@@ -26,6 +27,9 @@ const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 /// alive without output, for example retrying a camera that times out or with a stuck encoder.
 const MIN_STALL_LIMIT: Duration = Duration::from_secs(30);
 const STALL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a process may take to end after SIGKILL. One that takes longer is stuck in the
+/// kernel, which SIGKILL can't interrupt: a camera driver that hung waiting on the hardware.
+const KILL_GRACE: Duration = Duration::from_secs(30);
 /// Live frames buffered for a hub that falls behind; beyond this, frames are dropped.
 const LIVE_QUEUE: usize = 30;
 
@@ -68,8 +72,39 @@ struct State {
     last_frame: Option<Instant>,
     /// How long the running process may go without producing a frame.
     stall_limit: Duration,
+    /// When the running process was sent SIGKILL for not producing frames.
+    killed: Option<Instant>,
+    /// The running process outlived SIGKILL; it's never sent another.
+    stuck: bool,
+    /// When this source started.
+    opened: Option<Stamp>,
+    /// The newest frame of any process, still or video.
+    last_good: Option<Stamp>,
     /// Set by [`Rpicam::shutdown`]: no new process is started.
     stopping: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Stamp {
+    at: Instant,
+    wall: SystemTime,
+}
+
+impl Stamp {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+}
+
+/// Whether the camera is producing frames, for the status file.
+pub struct Health {
+    pub state: CameraState,
+    pub message: String,
+    /// When the last frame arrived, or when the source started if none has.
+    pub last_frame: SystemTime,
 }
 
 struct Live {
@@ -94,7 +129,10 @@ pub struct LiveFrames {
 impl Rpicam {
     pub fn start(config: &RpicamConfig) -> Result<Self> {
         let shared = Arc::new(Shared {
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                opened: Some(Stamp::now()),
+                ..State::default()
+            }),
             new_frame: Condvar::new(),
         });
         let config = config.clone();
@@ -143,6 +181,36 @@ impl Rpicam {
         if state.live.as_ref().is_some_and(|live| live.id == id) {
             self.shared.switch(&mut state, None);
         }
+    }
+
+    pub fn health(&self) -> Health {
+        health(&self.shared.state.lock().unwrap(), Instant::now())
+    }
+}
+
+fn health(state: &State, now: Instant) -> Health {
+    let last = state
+        .last_good
+        .or(state.opened)
+        .expect("set when the source starts");
+    let quiet = now.duration_since(last.at) > state.stall_limit.max(MIN_STALL_LIMIT);
+    let (camera_state, message) = if state.stuck {
+        (CameraState::Stuck, state.last_error.clone())
+    } else if !quiet {
+        match state.last_good {
+            Some(_) => (CameraState::Ok, Some("sending frames".into())),
+            None => (
+                CameraState::Starting,
+                Some("waiting for the first frame".into()),
+            ),
+        }
+    } else {
+        (CameraState::NoFrames, state.last_error.clone())
+    };
+    Health {
+        state: camera_state,
+        message: message.unwrap_or_else(|| "no frames".into()),
+        last_frame: last.wall,
     }
 }
 
@@ -287,28 +355,62 @@ fn stall_limit(framerate: f32) -> Duration {
 
 /// Kills an rpicam-vid that's still running but has stopped producing frames. [`supervise`] then
 /// starts a new one, which rebuilds everything a process owns: libcamera's state, the encoder and
-/// its device handles. A hardware fault still needs a person; the log at least says so.
+/// its device handles. One that outlives SIGKILL is stuck in the kernel; that's reported once,
+/// and the reboot watchdog (`prusa-connect-camera watchdog`) takes it from there.
 fn restart_when_stalled(shared: &Shared) {
     loop {
         thread::sleep(STALL_CHECK_INTERVAL);
         let mut state = shared.state.lock().unwrap();
-        let (Some(pid), Some(last_frame)) = (state.pid, state.last_frame) else {
-            continue;
-        };
-        if last_frame.elapsed() > state.stall_limit {
-            let error = format!(
-                "rpicam-vid is running but sent no frames for {}s; check the camera and its cable",
-                state.stall_limit.as_secs()
-            );
-            log::warn!("{error}");
-            state.last_error = Some(error);
-            state.last_frame = Some(Instant::now());
-            // SAFETY: kill only sends a signal. `pid` is our child, cleared under the state lock
-            // before the child is reaped, so it can't refer to a reused process id. SIGKILL
-            // because a stalled process may not get as far as handling SIGTERM.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        match check_stall(&mut state, Instant::now()) {
+            Some(Stall::Kill(pid)) => {
+                log::warn!("{}", state.last_error.as_deref().unwrap_or_default());
+                // SAFETY: kill only sends a signal. `pid` is our child, cleared under the state
+                // lock before the child is reaped, so it can't refer to a reused process id.
+                // SIGKILL because a stalled process may not get as far as handling SIGTERM.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
+            Some(Stall::Stuck) => {
+                log::error!("{}", state.last_error.as_deref().unwrap_or_default());
+            }
+            None => {}
         }
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Stall {
+    /// The running process stopped producing frames: kill it.
+    Kill(u32),
+    /// It outlived SIGKILL.
+    Stuck,
+}
+
+/// What the watchdog does about the running process at `now`. Records why in `last_error`.
+fn check_stall(state: &mut State, now: Instant) -> Option<Stall> {
+    let (Some(pid), Some(last_frame)) = (state.pid, state.last_frame) else {
+        return None;
+    };
+    if let Some(killed) = state.killed {
+        if state.stuck || now.duration_since(killed) < KILL_GRACE {
+            return None;
+        }
+        state.stuck = true;
+        state.last_error = Some(format!(
+            "rpicam-vid (pid {pid}) is still there {}s after SIGKILL, so it's stuck in the \
+             kernel: the camera driver has hung, and only a reboot clears it",
+            KILL_GRACE.as_secs()
+        ));
+        return Some(Stall::Stuck);
+    }
+    if now.duration_since(last_frame) <= state.stall_limit {
+        return None;
+    }
+    state.killed = Some(now);
+    state.last_error = Some(format!(
+        "rpicam-vid is running but sent no frames for {}s; check the camera and its cable",
+        state.stall_limit.as_secs()
+    ));
+    Some(Stall::Kill(pid))
 }
 
 /// Runs rpicam-vid for as long as the program runs, restarting it when it stops or when the
@@ -394,6 +496,8 @@ fn stream(
         state.pid = Some(child.id());
         state.last_frame = Some(Instant::now());
         state.stall_limit = stall_limit;
+        state.killed = None;
+        state.stuck = false;
         // The mode changed while this process was starting, so it's already out of date.
         if state.generation != generation {
             let _ = child.kill();
@@ -426,15 +530,17 @@ fn read_snapshots(mut stdout: impl Read, shared: &Shared) -> Result<()> {
         }
         for frame in splitter.push(&buf[..n]) {
             let mut state = shared.state.lock().unwrap();
+            let now = Stamp::now();
             state.seq += 1;
             state.since_start += 1;
             state.latest = Some(Still {
                 jpeg: frame.into(),
                 seq: state.seq,
-                captured: Instant::now(),
-                wall: SystemTime::now(),
+                captured: now.at,
+                wall: now.wall,
             });
-            state.last_frame = Some(Instant::now());
+            state.last_frame = Some(now.at);
+            state.last_good = Some(now);
             state.last_error = None;
             shared.new_frame.notify_all();
         }
@@ -455,11 +561,15 @@ fn read_live(
             return Ok(());
         }
         for unit in units.push(&buf[..n]) {
-            let captured = Instant::now();
-            shared.state.lock().unwrap().last_frame = Some(captured);
+            let now = Stamp::now();
+            {
+                let mut state = shared.state.lock().unwrap();
+                state.last_frame = Some(now.at);
+                state.last_good = Some(now);
+            }
             let frame = VideoFrame {
                 data: Bytes::from(unit),
-                captured,
+                captured: now.at,
             };
             match frames.try_send(frame) {
                 // A hub that falls behind loses frames; the next keyframe recovers its viewers.
@@ -510,6 +620,56 @@ mod tests {
         assert_eq!(stall_limit(1.0), MIN_STALL_LIMIT);
         assert_eq!(stall_limit(12.0), MIN_STALL_LIMIT);
         assert_eq!(stall_limit(0.05), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn kills_a_stalled_process_once_then_calls_it_stuck() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut state = State {
+            pid: Some(42),
+            last_frame: Some(start),
+            stall_limit: MIN_STALL_LIMIT,
+            opened: Some(Stamp::now()),
+            ..State::default()
+        };
+        assert_eq!(check_stall(&mut state, at(10)), None);
+        assert_eq!(check_stall(&mut state, at(31)), Some(Stall::Kill(42)));
+        assert_eq!(health(&state, at(31)).state, CameraState::NoFrames);
+        // It gets time to end, and isn't killed again meanwhile.
+        assert_eq!(check_stall(&mut state, at(45)), None);
+        assert_eq!(check_stall(&mut state, at(62)), Some(Stall::Stuck));
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("only a reboot clears it")
+        );
+        // Said once.
+        assert_eq!(check_stall(&mut state, at(600)), None);
+        let health = health(&state, at(600));
+        assert_eq!(health.state, CameraState::Stuck);
+        assert_eq!(health.last_frame, state.opened.unwrap().wall);
+    }
+
+    #[test]
+    fn reports_whether_frames_arrive() {
+        let start = Stamp::now();
+        let at = |secs| start.at + Duration::from_secs(secs);
+        let mut state = State {
+            opened: Some(start),
+            ..State::default()
+        };
+        assert_eq!(health(&state, at(5)).state, CameraState::Starting);
+        assert_eq!(health(&state, at(60)).state, CameraState::NoFrames);
+        state.last_good = Some(start);
+        assert_eq!(health(&state, at(5)).state, CameraState::Ok);
+        state.last_error = Some("rpicam-vid stopped (exit status: 255)".into());
+        let quiet = health(&state, at(120));
+        assert_eq!(quiet.state, CameraState::NoFrames);
+        assert_eq!(quiet.message, "rpicam-vid stopped (exit status: 255)");
+        assert_eq!(quiet.last_frame, start.wall);
     }
 
     #[test]

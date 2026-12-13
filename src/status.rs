@@ -1,6 +1,6 @@
-//! What each output is doing, for `prusa-connect-camera status` and the deploy scripts. The
-//! service writes it to `$RUNTIME_DIRECTORY/status.json` whenever an output's state changes, so
-//! scripts don't have to read the log.
+//! What each output and camera is doing, for `prusa-connect-camera status`, the deploy scripts
+//! and the reboot watchdog. The service writes it to `$RUNTIME_DIRECTORY/status.json` whenever a
+//! state changes, so they don't have to read the log.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -47,11 +47,37 @@ pub struct OutputStatus {
     pub since: u64,
 }
 
+/// Whether a camera is producing frames, whatever its outputs do with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraState {
+    /// No frame yet, and it hasn't been long.
+    Starting,
+    Ok,
+    /// No frame for a while; rpicam-vid is being restarted.
+    NoFrames,
+    /// rpicam-vid outlived SIGKILL: the camera driver is stuck in the kernel, and only a reboot
+    /// clears it.
+    Stuck,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraStatus {
+    pub state: CameraState,
+    pub message: String,
+    /// In seconds since the Unix epoch. For `no_frames` and `stuck`, when the last frame arrived
+    /// (or the service started, if none has); otherwise when it entered this state.
+    pub since: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Report {
     pub pid: u32,
     /// By label, e.g. `cam0/cloud`.
     pub outputs: BTreeMap<String, OutputStatus>,
+    /// By camera id, for cameras with the rpicam source. Missing from older versions' files.
+    #[serde(default)]
+    pub cameras: BTreeMap<String, CameraStatus>,
 }
 
 impl Report {
@@ -94,7 +120,7 @@ impl Status {
             path,
             report: Report {
                 pid: std::process::id(),
-                outputs: BTreeMap::new(),
+                ..Report::default()
             },
             write_failed: false,
         })))
@@ -119,11 +145,41 @@ impl Status {
         }
         let since = match previous {
             Some(p) if p.state == state => p.since,
-            _ => now(),
+            _ => unix(SystemTime::now()),
         };
         inner.report.outputs.insert(
             label.to_owned(),
             OutputStatus {
+                state,
+                message,
+                since,
+            },
+        );
+        inner.write();
+    }
+
+    /// Records a camera's state. `since` is used when the state changes; a new message in the
+    /// same state keeps the time the state began.
+    pub fn set_camera(
+        &self,
+        id: &str,
+        state: CameraState,
+        message: impl Into<String>,
+        since: SystemTime,
+    ) {
+        let message = message.into();
+        let mut inner = self.0.lock().unwrap();
+        let previous = inner.report.cameras.get(id);
+        if previous.is_some_and(|p| p.state == state && p.message == message) {
+            return;
+        }
+        let since = match previous {
+            Some(p) if p.state == state => p.since,
+            _ => unix(since),
+        };
+        inner.report.cameras.insert(
+            id.to_owned(),
+            CameraStatus {
                 state,
                 message,
                 since,
@@ -166,10 +222,9 @@ impl Inner {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Seconds since the Unix epoch.
+pub fn unix(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 pub fn read(path: &Path) -> Result<Report> {
@@ -218,5 +273,30 @@ mod tests {
         assert_eq!(report.pid, std::process::id());
         assert_eq!(report.outputs["cam0/cloud"].message, "uploading every 15s");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_camera_keeps_the_time_its_state_began() {
+        let status = Status::new(None);
+        let at = |secs| UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        status.set_camera("cam0", CameraState::NoFrames, "no frames for 30s", at(100));
+        status.set_camera("cam0", CameraState::NoFrames, "rpicam-vid stopped", at(200));
+        let camera = &status.report().cameras["cam0"];
+        assert_eq!(
+            (camera.since, camera.message.as_str()),
+            (100, "rpicam-vid stopped")
+        );
+        status.set_camera("cam0", CameraState::Stuck, "stuck", at(100));
+        status.set_camera("cam0", CameraState::Ok, "sending frames", at(500));
+        assert_eq!(status.report().cameras["cam0"].since, 500);
+    }
+
+    #[test]
+    fn reads_a_file_from_before_cameras_were_reported() {
+        let old =
+            r#"{"pid": 7, "outputs": {"cam0/cloud": {"state": "ok", "message": "", "since": 1}}}"#;
+        let report: Report = serde_json::from_str(old).unwrap();
+        assert!(report.cameras.is_empty());
+        assert_eq!(report.verdict(), exit::OK);
     }
 }

@@ -75,7 +75,9 @@ sudo install -m 644 config.example.toml /etc/prusa-connect-camera/config.toml
 # Paste the token, press Enter, then Ctrl-D:
 sudo sh -c 'umask 077; cat > /etc/prusa-connect-camera/credentials/cam0'
 sudo install -m 644 packaging/prusa-connect-camera.service /etc/systemd/system/
+sudo install -m 644 packaging/prusa-connect-camera-watchdog.service /etc/systemd/system/
 sudo systemctl daemon-reload
+sudo systemctl enable --now prusa-connect-camera-watchdog  # optional, see below
 ```
 
 Edit `/etc/prusa-connect-camera/config.toml`, then check the setup with one upload before
@@ -112,6 +114,42 @@ different fingerprint. Delete and re-add it in Prusa Connect to start over, and 
 
 Add a `[[camera]]` section per camera (see [config.example.toml](config.example.toml)), each
 with its own token from Prusa Connect, and a matching `LoadCredential=` line in the unit.
+
+### When the camera fails: the reboot watchdog
+
+A camera that stops sending frames gets `rpicam-vid` restarted every 30 seconds. That fixes most
+hiccups, but not a hung camera driver. On a Pi 4 the sensor can drop off its bus
+(`imx708_start_streaming failed to set common settings` in `journalctl -k`), and the ISP driver
+then waits forever for buffers that never come back. `rpicam-vid` is then stuck in the kernel:
+SIGKILL can't end it, the driver can't be unloaded while it's inside, and only a reboot brings
+the camera back. The service logs this once, as `rpicam-vid (pid …) is still there 30s after
+SIGKILL`, and `status` shows the camera as `stuck`.
+
+The service runs unprivileged and can't reboot, so a second service does it:
+`prusa-connect-camera-watchdog`, running `prusa-connect-camera watchdog` as root. `deploy.sh`
+installs and turns it on. It reboots the Pi when:
+
+- a thread of the camera service has been stuck in the kernel (state D) for 3 minutes. It reads
+  this from the kernel itself, and logs which driver function the thread is stuck in.
+- a camera has sent no frame for 30 minutes, though `rpicam-vid` kept being restarted. A reboot
+  powers the camera off and on, and detects it again.
+
+It waits until the Pi has been up 10 minutes. When a reboot doesn't help, it waits 1 hour before
+the next, then 4 hours, then 24 hours, so a dead or unplugged camera costs a reboot a day at most.
+The count starts over once every camera sends frames again. On a Pi that also runs something
+that matters more than its camera, such as a prusa-connect server, change the limits or turn it
+off:
+
+```shell
+sudo systemctl edit prusa-connect-camera-watchdog   # e.g. ExecStart= then ExecStart=… --no-frames-after 0
+sudo systemctl disable --now prusa-connect-camera-watchdog
+journalctl -u prusa-connect-camera-watchdog          # what it saw and why it rebooted
+```
+
+Raspberry Pi OS keeps the journal in memory, so a reboot loses the log of why it happened. The
+watchdog also keeps the time and reason of its last reboot in
+`/var/lib/prusa-connect-camera-watchdog/reboots.json`, and logs them when it starts. `--dry-run`
+logs when it would reboot without rebooting.
 
 ## Live view
 
@@ -229,9 +267,11 @@ It's read-only: the camera list, the latest still (with `max_age` and `wait`), a
 status. Like RTSP it has no password, and only private networks may connect.
 [docs/api.md](docs/api.md) is the full contract.
 
-`prusa-connect-camera status` shows what each output of the running service is doing:
+`prusa-connect-camera status` shows whether each camera is sending frames, and what each output
+of the running service is doing:
 
 ```
+cam0                     ok        sending frames
 cam0/cloud               ok        uploading every 15s
 cam0/local               retrying  request to https://connect.example.org failed: …
 ```
@@ -242,10 +282,11 @@ cam0/local               retrying  request to https://connect.example.org failed
 |---|---|
 | `run` | Upload from every configured camera until stopped (what the service runs) |
 | `test` | Capture one frame, send it to each output, and print what each answered |
-| `status [--wait SECS]` | Show what each output of the running service is doing |
+| `status [--wait SECS]` | Show whether each camera sends frames, and what each output is doing |
 | `snapshot -o file.jpg` | Capture one frame and save it locally, e.g. to check framing |
 | `list-cameras` | List the cameras and sensor modes `rpicam-vid` can see |
 | `fingerprint show` / `fingerprint import <value>` | Show or set a camera's fingerprint |
+| `watchdog [--dry-run]` | Reboot the Pi when a camera has failed in a way only a reboot fixes (what the watchdog service runs, as root) |
 
 All of them take `--config <path>` (default `/etc/prusa-connect-camera/config.toml`) and,
 when several cameras are configured, `--camera <id>`.

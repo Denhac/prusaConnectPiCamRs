@@ -9,7 +9,7 @@
 #   remote.sh remove-rtsp
 #   remote.sh api                             the directory also holds api.toml
 #   remote.sh remove-api
-# Every mode also installs the program and unit from the directory. Exits 0 when every output
+# Every mode also installs the program and units from the directory. Exits 0 when every output
 # uploads (or is paused), 3 when the new version runs but an output needs attention, and 1 on
 # failure, after putting the previous version and settings back.
 set -euo pipefail
@@ -17,6 +17,8 @@ set -euo pipefail
 readonly SERVICE=prusa-connect-camera
 readonly BIN=/usr/local/bin/prusa-connect-camera
 readonly UNIT=/etc/systemd/system/$SERVICE.service
+readonly WATCHDOG=prusa-connect-camera-watchdog
+readonly WATCHDOG_UNIT=/etc/systemd/system/$WATCHDOG.service
 readonly ETC=/etc/prusa-connect-camera
 readonly CONFIG=$ETC/config.toml
 readonly CREDENTIALS=$ETC/credentials
@@ -62,6 +64,7 @@ backup=$bundle/backup
 mkdir -p "$backup"
 if [[ -f $BIN ]]; then cp -p "$BIN" "$backup/bin"; fi
 if [[ -f $UNIT ]]; then cp -p "$UNIT" "$backup/unit"; fi
+if [[ -f $WATCHDOG_UNIT ]]; then cp -p "$WATCHDOG_UNIT" "$backup/watchdog-unit"; fi
 if [[ -d $ETC ]]; then cp -a "$ETC" "$backup/etc"; fi
 if [[ -f $FINGERPRINT ]]; then cp -p "$FINGERPRINT" "$backup/fingerprint"; fi
 
@@ -77,8 +80,16 @@ restore() {
   restore_settings
   if [[ -f $backup/bin ]]; then cp -p "$backup/bin" "$BIN"; fi
   if [[ -f $backup/unit ]]; then cp -p "$backup/unit" "$UNIT"; fi
+  if [[ -f $backup/watchdog-unit ]]; then
+    cp -p "$backup/watchdog-unit" "$WATCHDOG_UNIT"
+  else
+    # The previous program has no watchdog.
+    systemctl disable --now --quiet "$WATCHDOG" 2>/dev/null || true
+    rm -f "$WATCHDOG_UNIT"
+  fi
   systemctl daemon-reload
   systemctl restart "$SERVICE" || true
+  systemctl try-restart "$WATCHDOG" || true
 }
 
 case $mode in
@@ -151,11 +162,22 @@ fi
 install -m 755 prusa-connect-camera "$BIN.new"
 mv -f "$BIN.new" "$BIN"
 install -m 644 prusa-connect-camera.service "$UNIT"
+new_watchdog=false
+[[ -f $WATCHDOG_UNIT ]] || new_watchdog=true
+install -m 644 prusa-connect-camera-watchdog.service "$WATCHDOG_UNIT"
 systemctl daemon-reload
 systemctl enable --quiet "$SERVICE"
+# Turned on when it's first installed. Someone who turned it off on this Pi keeps it off.
+if $new_watchdog; then systemctl enable --quiet "$WATCHDOG"; fi
 step "installed build $(sha256sum "$BIN" | cut -c1-12); restarting the service"
 # A failed start is caught by the health check below, which can then roll back.
 systemctl restart "$SERVICE" || true
+if systemctl is-enabled --quiet "$WATCHDOG"; then
+  systemctl restart "$WATCHDOG" || true
+  step "reboot watchdog on ($(systemctl is-active "$WATCHDOG"))"
+else
+  step "reboot watchdog off; turn it on with: sudo systemctl enable --now $WATCHDOG"
+fi
 
 # The service's log since it last started.
 service_log() {

@@ -4,7 +4,7 @@
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use sd_notify::NotifyState;
@@ -15,7 +15,7 @@ use crate::outputs::connect_cloud::{self, live};
 use crate::outputs::{api, rtsp};
 use crate::source::rpicam::Rpicam;
 use crate::source::{self, CAPTURE_TIMEOUT, FrameSource};
-use crate::status::Status;
+use crate::status::{CameraState, Status};
 use crate::supervise::{self, Service};
 use crate::uploader::{MAX_BACKOFF, REQUEST_TIMEOUT, StillTarget, Uploader};
 
@@ -109,7 +109,8 @@ struct Running {
     live: Option<live::Live>,
     rtsp: Option<Service>,
     api: Option<Service>,
-    cameras: Vec<Rpicam>,
+    /// By camera id.
+    cameras: Vec<(String, Rpicam)>,
 }
 
 pub fn run(config: &Config) -> Result<()> {
@@ -131,7 +132,9 @@ pub fn run(config: &Config) -> Result<()> {
             stills: Arc::clone(&source.frames),
             hub: source.hub.clone(),
         });
-        cameras.extend(source.rpicam.clone());
+        if let Some(rpicam) = &source.rpicam {
+            cameras.push((camera.id.clone(), rpicam.clone()));
+        }
         let outputs = outputs(config, camera, &source)?;
         for target in outputs.stills {
             let frames = Arc::clone(&source.frames);
@@ -178,6 +181,7 @@ pub fn run(config: &Config) -> Result<()> {
     };
 
     let _ = sd_notify::notify(&[NotifyState::Ready]);
+    report_cameras(&running, &status);
     let watchdog = sd_notify::watchdog_enabled();
     let tick = watchdog.map_or(Duration::from_secs(10), |timeout| timeout / 2);
     loop {
@@ -189,6 +193,7 @@ pub fn run(config: &Config) -> Result<()> {
             }
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
+        report_cameras(&running, &status);
         // A part that failed for good ends the program, and systemd starts it again.
         if let Err(e) = check(&running) {
             log::error!("{e:#}; stopping, to be restarted");
@@ -198,6 +203,19 @@ pub fn run(config: &Config) -> Result<()> {
         if watchdog.is_some() {
             let _ = sd_notify::notify(&[NotifyState::Watchdog]);
         }
+    }
+}
+
+/// Records whether each camera is producing frames, for `status` and the reboot watchdog, which
+/// reboots the Pi when one has stopped for good.
+fn report_cameras(running: &Running, status: &Status) {
+    for (id, camera) in &running.cameras {
+        let health = camera.health();
+        let since = match health.state {
+            CameraState::NoFrames | CameraState::Stuck => health.last_frame,
+            CameraState::Starting | CameraState::Ok => SystemTime::now(),
+        };
+        status.set_camera(id, health.state, health.message, since);
     }
 }
 
@@ -236,7 +254,7 @@ fn shutdown(running: &Running) {
     if let Some(live) = &running.live {
         live.stop();
     }
-    for camera in &running.cameras {
+    for (_, camera) in &running.cameras {
         camera.shutdown(CAMERA_SHUTDOWN);
     }
 }

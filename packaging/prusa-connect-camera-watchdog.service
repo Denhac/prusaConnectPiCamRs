@@ -1,0 +1,23 @@
+[Unit]
+Description=Reboot the Pi when its camera has failed in a way only a reboot fixes
+
+[Service]
+# Reboots when a thread of prusa-connect-camera has been stuck in the kernel for 3 minutes (a hung
+# camera driver), or a camera has sent no frame for 30 minutes. When reboots don't help, the next
+# waits 1, 4, then 24 hours. Change the limits with `systemctl edit`, e.g. --no-frames-after 0 to
+# turn that check off; `prusa-connect-camera watchdog --help` lists them.
+ExecStart=/usr/local/bin/prusa-connect-camera watchdog
+Restart=always
+RestartSec=10
+
+# Root, to read the camera service's kernel stacks and to reboot. Its own state is the only
+# thing it writes.
+StateDirectory=prusa-connect-camera-watchdog
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -28,7 +28,7 @@ install  Sets up a Pi with its Prusa Connect camera token and a fresh config nam
          Pi's current one gets a new fingerprint, unless --fingerprint imports the one
          the camera is already registered with. --live offers live view in Prusa
          Connect, which needs a token from "Add web camera".
-upgrade  Replaces the program and its systemd unit on Pis that are already installed.
+upgrade  Replaces the program and its systemd units on Pis that are already installed.
          Their tokens, config and fingerprints are left alone.
 add-local
          Also sends the Pi's pictures to a self-hosted prusa-connect server at URL, as
@@ -49,7 +49,9 @@ remove-api
          Stops serving the API.
 
 Every command builds the program first, checks each Pi has a working camera before
-copying anything, installs the program, and waits for every output to upload. If the new
+copying anything, installs the program, and waits for every output to upload. It also
+installs the reboot watchdog, which reboots a Pi whose camera has failed in a way only a
+reboot fixes, and turns it on the first time; a Pi where it was turned off keeps it off. If the new
 version fails, the previous version and settings are put back. If it runs but an output
 can't upload, e.g. because its server is down, it stays and is listed as needing attention.
 
@@ -229,8 +231,10 @@ binary=$repo/target/$TARGET/release/prusa-connect-camera
 make_bundle() {
   local host=$1 dir=$2 sensor=$3 files
   mkdir -p "$dir"
-  cp "$binary" "$repo/packaging/prusa-connect-camera.service" "$repo/deploy/remote.sh" "$dir/"
-  files=(prusa-connect-camera prusa-connect-camera.service remote.sh)
+  cp "$binary" "$repo/packaging/prusa-connect-camera.service" \
+    "$repo/packaging/prusa-connect-camera-watchdog.service" "$repo/deploy/remote.sh" "$dir/"
+  files=(prusa-connect-camera prusa-connect-camera.service prusa-connect-camera-watchdog.service
+    remote.sh)
   if [[ $mode == install ]]; then
     printf '%s\n' "$token" >"$dir/token"
     write_config "${name:-$host}" "$live" "$sensor" <"$repo/config.example.toml" >"$dir/config.toml"

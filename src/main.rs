@@ -8,6 +8,7 @@ mod source;
 mod status;
 mod supervise;
 mod uploader;
+mod watchdog;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,6 +81,33 @@ enum Command {
         #[arg(short, long)]
         quiet: bool,
     },
+    /// Reboot the Pi when a camera has failed in a way only a reboot fixes. Runs as root, as the
+    /// prusa-connect-camera-watchdog service. Durations are like 90s, 30m or 2h; 0 turns a check
+    /// off.
+    Watchdog {
+        /// Reboot when a thread of the camera service has been stuck in the kernel this long:
+        /// the camera driver has hung.
+        #[arg(long, default_value = "3m", value_parser = watchdog::parse_duration)]
+        stuck_after: Duration,
+        /// Reboot when a camera has sent no frame for this long.
+        #[arg(long, default_value = "30m", value_parser = watchdog::parse_duration)]
+        no_frames_after: Duration,
+        /// Never reboot sooner than this after the Pi starts.
+        #[arg(long, default_value = "10m", value_parser = watchdog::parse_duration)]
+        min_uptime: Duration,
+        /// Log when it would reboot, without rebooting.
+        #[arg(long)]
+        dry_run: bool,
+        /// The status file the camera service writes.
+        #[arg(long, default_value = status::DEFAULT_PATH)]
+        file: PathBuf,
+        /// The camera service's cgroup.
+        #[arg(long, default_value = watchdog::DEFAULT_CGROUP)]
+        cgroup: PathBuf,
+        /// Where it counts its reboots, to wait longer when they don't help.
+        #[arg(long, default_value = watchdog::DEFAULT_STATE_FILE)]
+        state_file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -139,6 +167,23 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::ListCameras => source::rpicam::list_cameras(),
         Command::Status { .. } => unreachable!("handled in main"),
+        Command::Watchdog {
+            stuck_after,
+            no_frames_after,
+            min_uptime,
+            dry_run,
+            file,
+            cgroup,
+            state_file,
+        } => watchdog::run(&watchdog::Settings {
+            stuck_after,
+            no_frames_after,
+            min_uptime,
+            dry_run,
+            status_file: file,
+            cgroup,
+            state_file,
+        }),
         Command::Fingerprint { action } => {
             let config = load_config()?;
             match action {
@@ -191,15 +236,30 @@ fn show_status(file: &Path, wait: Duration, quiet: bool) -> u8 {
         thread::sleep(Duration::from_secs(1));
     };
     if !quiet && let Some(report) = report {
+        for (id, camera) in &report.cameras {
+            println!(
+                "{id:<24} {:<9} {}",
+                state_name(camera.state),
+                camera.message
+            );
+        }
         for (label, output) in &report.outputs {
-            let state = serde_json::to_value(output.state)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            println!("{label:<24} {state:<9} {}", output.message);
+            println!(
+                "{label:<24} {:<9} {}",
+                state_name(output.state),
+                output.message
+            );
         }
     }
     code
+}
+
+/// A state as the status file spells it.
+fn state_name(state: impl serde::Serialize) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn snapshot(camera: &config::CameraConfig, output: &Path) -> Result<()> {

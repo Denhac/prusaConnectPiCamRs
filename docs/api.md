@@ -76,7 +76,8 @@ version may answer the same request with 200.
 
 ## `GET /v1/status`
 
-What each of the Pi's outputs is doing, the same report `prusa-connect-camera status` prints:
+Whether each camera is sending frames, and what each of the Pi's outputs is doing: the same
+report `prusa-connect-camera status` prints.
 
 ```json
 {
@@ -84,12 +85,18 @@ What each of the Pi's outputs is doing, the same report `prusa-connect-camera st
   "outputs": {
     "cam0/cloud": { "state": "ok", "message": "uploading every 15s", "since": 1795374601 },
     "rtsp": { "state": "ok", "message": "listening on 0.0.0.0:8554, 0 watching", "since": 1795374590 }
+  },
+  "cameras": {
+    "cam0": { "state": "ok", "message": "sending frames", "since": 1795374595 }
   }
 }
 ```
 
-`state` is one of `starting`, `ok`, `paused`, `auth` (a server refused the credentials) and
-`retrying`. `since` is in seconds since 1970.
+An output's `state` is one of `starting`, `ok`, `paused`, `auth` (a server refused the
+credentials) and `retrying`. A camera's is one of `starting`, `ok`, `no_frames` (`rpicam-vid` is
+being restarted) and `stuck` (the camera driver hung, and only a reboot clears it). `since` is in
+seconds since 1970: when the state began, except for `no_frames` and `stuck`, where it's when the
+last frame arrived. Versions before cameras were reported leave `cameras` out.
 
 ## `GET /v1`
 
