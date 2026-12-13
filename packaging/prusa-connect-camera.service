@@ -15,6 +15,11 @@ RuntimeDirectory=prusa-connect-camera
 Restart=always
 RestartSec=10
 WatchdogSec=60
+# An orderly stop takes under 10 s: closing live view sessions, which releases their relay
+# allocations, takes up to 6 s, and rpicam-vid gets 3 s. The default of 90 s only matters when
+# rpicam-vid is stuck in a hung camera driver, which no signal ends: systemd would wait twice,
+# 3 minutes in all, before giving up on it, and so delay the reboot that clears it.
+TimeoutStopSec=20s
 
 DynamicUser=yes
 SupplementaryGroups=video
