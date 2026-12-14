@@ -23,3 +23,7 @@ server_camera = "camera-pi-5"
 # Read the token from a file instead of the credential, e.g. when testing by hand.
 # token_file = "/home/pi/local.token"
 # insecure_http = false
+# Trust only the certificates in this PEM file for the server, in place of the public
+# certificate authorities: its self-signed certificate, or a private CA's. Remove it once the
+# server has a certificate from a public authority.
+# ca_file = "/etc/prusa-connect-camera/local-local-ca.pem"

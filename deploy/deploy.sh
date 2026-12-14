@@ -13,8 +13,8 @@ usage() {
 Usage:
   deploy/deploy.sh install HOST [--token-file FILE] [--name NAME] [--fingerprint VALUE] [--live]
   deploy/deploy.sh upgrade HOST...
-  deploy/deploy.sh add-local HOST --url URL --server-camera NAME [--id ID] [--token-file FILE]
-                             [--insecure-http]
+  deploy/deploy.sh add-local HOST --url URL --server-camera NAME [--id ID]
+                             [--token-file FILE | --keep-token] [--ca-file FILE] [--insecure-http]
   deploy/deploy.sh remove-local HOST [--id ID]
   deploy/deploy.sh rtsp HOST [--listen ADDRESS:PORT]
   deploy/deploy.sh remove-rtsp HOST
@@ -36,6 +36,10 @@ add-local
          given --token-file). ID (default: local) names the output; use another to add a
          second server, or the same to replace one. URL must be https, unless
          --insecure-http allows http for a test server.
+         --keep-token keeps the token the output ID already has on the Pi, to change
+         only its settings. --ca-file trusts only the certificate in FILE (PEM) for the
+         server, e.g. its self-signed one; leave it out once the server has a certificate
+         from a public authority, and the next add-local removes it from the Pi.
 remove-local
          Stops sending to the server added as ID (default: local).
 rtsp     Serves the Pi's live video over RTSP at rtsp://<Pi>:8554/cam0 to anyone on a
@@ -84,6 +88,8 @@ url=""
 server_camera=""
 output_id=local
 insecure_http=false
+keep_token=false
+ca_file=""
 listen=""
 build=true
 check_camera=true
@@ -99,6 +105,8 @@ while (( $# )); do
     --server-camera) server_camera=${2:?--server-camera needs a value}; shift ;;
     --id) output_id=${2:?--id needs a value}; shift ;;
     --insecure-http) insecure_http=true ;;
+    --keep-token) keep_token=true ;;
+    --ca-file) ca_file=${2:?--ca-file needs a value}; shift ;;
     --listen) listen=${2:?--listen needs a value}; shift ;;
     --skip-build) build=false ;;
     --skip-camera-check) check_camera=false ;;
@@ -133,6 +141,14 @@ case $mode in
       die "--url is a Tailscale address; use the server's LAN name or address"
     fi
     [[ $server_camera =~ ^[A-Za-z0-9._-]+$ ]] || die "--server-camera may only contain letters, digits, '.', '-' and '_'"
+    if [[ -n $ca_file ]]; then
+      [[ $scheme == https ]] || die "--ca-file is for an https --url"
+      [[ -r $ca_file ]] || die "can't read $ca_file"
+      grep -q -- '-----BEGIN CERTIFICATE-----' "$ca_file" || die "$ca_file holds no PEM certificate"
+    fi
+    if $keep_token && [[ -n $token_file ]]; then
+      die "--keep-token keeps the Pi's token, so it takes no --token-file"
+    fi
     ;;&
   add-local | remove-local)
     [[ $output_id =~ ^[A-Za-z0-9_-]+$ ]] || die "--id may only contain letters, digits, '-' and '_'"
@@ -140,12 +156,15 @@ case $mode in
   install | remove-rtsp | remove-api) ;;
   upgrade)
     (( ${#hosts[@]} > 0 )) || die "upgrade needs at least one host"
-    if [[ -n $token_file$name$fingerprint$url$server_camera ]] || $live; then
+    if [[ -n $token_file$name$fingerprint$url$server_camera$ca_file ]] || $live || $keep_token; then
       die "upgrade keeps each Pi's tokens and settings; use install or add-local to change them"
     fi
     ;;
   *) usage >&2; exit 2 ;;
 esac
+if [[ $mode != add-local ]] && { $keep_token || [[ -n $ca_file ]]; }; then
+  die "--keep-token and --ca-file are for add-local"
+fi
 if [[ -n $fingerprint && ! $fingerprint =~ ^[A-Za-z0-9-]{16,40}$ ]]; then
   die "a fingerprint is 16-40 letters, digits or '-'"
 fi
@@ -154,7 +173,7 @@ if [[ -n ${SSHPASS:-} ]] && ! command -v sshpass >/dev/null; then
 fi
 
 token=""
-if [[ $mode == install || $mode == add-local ]]; then
+if [[ $mode == install ]] || { [[ $mode == add-local ]] && ! $keep_token; }; then
   if [[ -n $token_file ]]; then
     token=$(<"$token_file")
   elif [[ -t 0 ]]; then
@@ -240,9 +259,16 @@ make_bundle() {
     write_config "${name:-$host}" "$live" "$sensor" <"$repo/config.example.toml" >"$dir/config.toml"
     files+=(token config.toml)
   elif [[ $mode == add-local ]]; then
-    printf '%s\n' "$token" >"$dir/token"
+    if ! $keep_token; then
+      printf '%s\n' "$token" >"$dir/token"
+      files+=(token)
+    fi
+    if [[ -n $ca_file ]]; then
+      cp "$ca_file" "$dir/ca.pem"
+      files+=(ca.pem)
+    fi
     write_output >"$dir/output.toml"
-    files+=(token output.toml)
+    files+=(output.toml)
   elif [[ $mode == rtsp || $mode == api ]]; then
     write_listener "$mode" >"$dir/$mode.toml"
     files+=("$mode.toml")
@@ -292,6 +318,10 @@ write_output() {
   if $insecure_http; then
     printf 'insecure_http = true\n'
   fi
+  # remote.sh installs ca.pem here.
+  if [[ -n $ca_file ]]; then
+    printf 'ca_file = "/etc/prusa-connect-camera/local-%s-ca.pem"\n' "$output_id"
+  fi
 }
 
 # The drop-in for rtsp or api. Its value was checked above and needs no escaping.
@@ -321,6 +351,7 @@ deploy_host() {
     args="$mode"
     [[ -n $fingerprint ]] && args+=" --fingerprint $fingerprint"
     [[ $mode == *-local ]] && args+=" --id $output_id"
+    [[ $mode == add-local ]] && $keep_token && args+=" --keep-token"
     remote_sudo "$host" "bash $dir/remote.sh $args" || status=$?
   else
     status=1

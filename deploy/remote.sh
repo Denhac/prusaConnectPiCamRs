@@ -3,7 +3,9 @@
 # when done, since it may hold a token.
 #   remote.sh install [--fingerprint VALUE]   the directory also holds token and config.toml
 #   remote.sh upgrade
-#   remote.sh add-local --id ID               the directory also holds token and output.toml
+#   remote.sh add-local --id ID [--keep-token]
+#                                             the directory also holds output.toml, token
+#                                             unless --keep-token, and maybe ca.pem
 #   remote.sh remove-local --id ID
 #   remote.sh rtsp                            the directory also holds rtsp.toml
 #   remote.sh remove-rtsp
@@ -43,10 +45,12 @@ mode=${1:-}
 shift || true
 fingerprint=""
 id=""
+keep_token=false
 while (( $# )); do
   case $1 in
     --fingerprint) fingerprint=${2:?--fingerprint needs a value}; shift 2 ;;
     --id) id=${2:?--id needs a value}; shift 2 ;;
+    --keep-token) keep_token=true; shift ;;
     *) fail "unknown option: $1" ;;
   esac
 done
@@ -54,6 +58,8 @@ case $mode in
   add-local | remove-local) [[ $id =~ ^[A-Za-z0-9_-]+$ ]] || fail "$mode needs --id" ;;
 esac
 readonly drop_in=$DROP_INS/local-$id.toml output_credential=$CREDENTIALS/cam0-$id
+# Where deploy.sh's output.toml points ca_file.
+readonly output_ca=$ETC/local-$id-ca.pem
 
 sha256sum --quiet --strict -c SHA256SUMS || fail "files were damaged in transfer"
 ./prusa-connect-camera --version >/dev/null || fail "the new program doesn't run on this Pi"
@@ -110,18 +116,29 @@ case $mode in
   upgrade | add-local | remove-local | rtsp | remove-rtsp | api | remove-api)
     [[ -f $CONFIG ]] || fail "prusa-connect-camera isn't installed here yet; use install"
     ;;
-  *) fail "usage: remote.sh install|upgrade|add-local|remove-local|rtsp|remove-rtsp|api|remove-api [--fingerprint VALUE] [--id ID]" ;;
+  *) fail "usage: remote.sh install|upgrade|add-local|remove-local|rtsp|remove-rtsp|api|remove-api [--fingerprint VALUE] [--id ID] [--keep-token]" ;;
 esac
 case $mode in
   add-local)
     install -d -m 755 "$DROP_INS"
-    install -m 600 token "$output_credential"
+    if $keep_token; then
+      [[ -f $output_credential ]] || fail "output $id has no token here to keep ($output_credential)"
+      step "keeping output $id's token"
+    else
+      install -m 600 token "$output_credential"
+    fi
+    if [[ -f ca.pem ]]; then
+      install -m 644 ca.pem "$output_ca"
+      step "output $id trusts only the certificate in $output_ca"
+    else
+      rm -f "$output_ca"
+    fi
     install -m 644 output.toml "$drop_in"
     step "output $id installed"
     ;;
   remove-local)
     [[ -f $drop_in ]] || fail "there's no output $id here ($drop_in)"
-    rm -f "$drop_in" "$output_credential"
+    rm -f "$drop_in" "$output_credential" "$output_ca"
     step "output $id removed"
     ;;
   rtsp)

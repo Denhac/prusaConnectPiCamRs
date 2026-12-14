@@ -32,6 +32,8 @@ Options:
   --rtsp             Also serve live video from the Pi and use it for the camera's live view.
   --insecure-http    Allow http:// addresses, which send passwords and tokens unencrypted.
                      For a test server only.
+  --ca-file FILE     Trust only the certificate in FILE (PEM) for the server, here and on
+                     the Pi: for a server with a self-signed or private-CA certificate.
   -h, --help
 
 The administrator's login comes from PC_ADMIN_USER and PC_ADMIN_PASSWORD, or is asked for.
@@ -55,6 +57,7 @@ output_id=local
 days=365
 rtsp=false
 insecure_http=false
+ca_file=""
 while (( $# )); do
   case $1 in
     -h | --help) usage; exit 0 ;;
@@ -66,6 +69,7 @@ while (( $# )); do
     --days) days=${2:?--days needs a value}; shift ;;
     --rtsp) rtsp=true ;;
     --insecure-http) insecure_http=true ;;
+    --ca-file) ca_file=${2:?--ca-file needs a value}; shift ;;
     -*) die "unknown option: $1 (see --help)" ;;
     *) [[ -z $host ]] || die "one host at a time"; host=$1 ;;
   esac
@@ -86,6 +90,11 @@ for url in "$server" "$push_url"; do
     die "$url is http, which sends the login and token unencrypted; use https, or --insecure-http for a test server"
   fi
 done
+curl_tls=()
+if [[ -n $ca_file ]]; then
+  [[ -r $ca_file ]] || die "can't read $ca_file"
+  curl_tls=(--cacert "$ca_file")
+fi
 command -v curl >/dev/null || die "needs curl"
 command -v python3 >/dev/null || die "needs python3"
 
@@ -101,7 +110,8 @@ work=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pcc-provision.XXXXXX")
 logged_in=false
 cleanup() {
   if $logged_in; then
-    curl -sS -m 10 -b "$work/cookies" -X POST "$server/api/v1/auth/logout" -o /dev/null || true
+    curl -sS -m 10 "${curl_tls[@]}" -b "$work/cookies" -X POST "$server/api/v1/auth/logout" \
+      -o /dev/null || true
   fi
   rm -rf "$work"
 }
@@ -117,7 +127,7 @@ api() {
     printf '%s' "$body" >"$work/request"
     args+=(-H 'Content-Type: application/json' --data-binary "@$work/request")
   fi
-  curl -sS -m 30 -b "$work/cookies" -c "$work/cookies" -X "$method" "${args[@]}" \
+  curl -sS -m 30 "${curl_tls[@]}" -b "$work/cookies" -c "$work/cookies" -X "$method" "${args[@]}" \
     -o "$work/body" -w '%{http_code}' "$server$path"
 }
 
@@ -214,6 +224,7 @@ step "minted a token for $subject, valid until $expires_at"
 add_local=(add-local "$host" --url "$push_url" --server-camera "$camera" --id "$output_id"
   --token-file "$work/token")
 $insecure_http && add_local+=(--insecure-http)
+[[ -n $ca_file ]] && add_local+=(--ca-file "$ca_file")
 "$repo/deploy/deploy.sh" "${add_local[@]}" || die "deploy.sh add-local failed; the new token is left unused"
 
 if $rtsp; then

@@ -5,13 +5,15 @@
 //! in docs/design/compat.md.
 
 use std::net::ToSocketAddrs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use ureq::Agent;
 use ureq::http::Uri;
+use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
 
 use crate::config::{Token, default_interval, valid_id};
 use crate::net::is_tailscale;
@@ -40,6 +42,10 @@ pub struct Config {
     /// Allow an http:// address, which sends the token unencrypted. Only for a test server.
     #[serde(default)]
     pub insecure_http: bool,
+    /// Trust only the certificates in this PEM file for the server, in place of the public
+    /// certificate authorities: the server's own self-signed certificate, or a private CA's.
+    /// Remove it once the server has a certificate from a public authority.
+    pub ca_file: Option<PathBuf>,
 }
 
 fn default_id() -> String {
@@ -64,8 +70,32 @@ impl Config {
         );
         base_url(&self.url, self.insecure_http)
             .with_context(|| format!("output {id}: url {:?}", self.url))?;
+        ensure!(
+            self.ca_file.is_none() || self.url.starts_with("https://"),
+            "output {id}: ca_file is for an https:// url"
+        );
         Ok(())
     }
+}
+
+/// Reads the certificates in a PEM file. ureq skips any it can't use, so an empty or wrong file
+/// is refused here instead of failing every upload later.
+fn load_certificates(path: &Path) -> Result<Vec<Certificate<'static>>> {
+    let pem = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut certs = Vec::new();
+    for item in ureq::tls::parse_pem(&pem) {
+        if let PemItem::Certificate(cert) =
+            item.with_context(|| format!("{} isn't valid PEM", path.display()))?
+        {
+            certs.push(cert);
+        }
+    }
+    ensure!(
+        !certs.is_empty(),
+        "{} holds no certificate (-----BEGIN CERTIFICATE-----)",
+        path.display()
+    );
+    Ok(certs)
 }
 
 /// The camera's name goes into the path of a request that carries the token, so nothing in it may
@@ -110,6 +140,7 @@ pub struct ConnectLocal {
     token: Token,
     interval: Duration,
     agent: Agent,
+    ca_file: Option<PathBuf>,
 }
 
 impl ConnectLocal {
@@ -124,7 +155,14 @@ impl ConnectLocal {
     }
 
     fn new(config: &Config, token: Token) -> Result<Self> {
+        let mut tls = TlsConfig::builder();
+        if let Some(path) = &config.ca_file {
+            let certs = load_certificates(path)
+                .with_context(|| format!("output {}: ca_file", config.id))?;
+            tls = tls.root_certs(RootCerts::Specific(Arc::new(certs)));
+        }
         let agent = Agent::config_builder()
+            .tls_config(tls.build())
             .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false)
             // A redirect could carry the token to another server, so none is followed.
@@ -140,7 +178,27 @@ impl ConnectLocal {
             token,
             interval: Duration::from_secs(config.interval),
             agent,
+            ca_file: config.ca_file.clone(),
         })
+    }
+
+    /// Describes a failed request, with what to do when the server's certificate isn't trusted.
+    fn request_failed(&self, e: &ureq::Error) -> String {
+        let text = e.to_string();
+        if !text.contains("invalid peer certificate") {
+            return text;
+        }
+        match &self.ca_file {
+            Some(path) => format!(
+                "{text}; the server's certificate isn't the one in ca_file {}: if the server \
+                 now has a certificate from a public authority, remove ca_file",
+                path.display()
+            ),
+            None => format!(
+                "{text}; if the server's certificate is self-signed or from a private CA, set \
+                 ca_file to it"
+            ),
+        }
     }
 
     fn host_and_port(&self) -> Option<(String, u16)> {
@@ -184,7 +242,11 @@ impl ConnectLocal {
                 self.base,
                 response.status().as_u16()
             ),
-            Err(e) => log::warn!("[{label}] can't reach {}: {e}", self.base),
+            Err(e) => log::warn!(
+                "[{label}] can't reach {}: {}",
+                self.base,
+                self.request_failed(&e)
+            ),
         }
     }
 }
@@ -222,7 +284,13 @@ impl StillTarget for ConnectLocal {
             .header("Authorization", &format!("Bearer {}", self.token.as_str()))
             .content_type("image/jpeg")
             .send(jpeg)
-            .map_err(|e| SendError::Retry(format!("request to {} failed: {e}", self.base)))?;
+            .map_err(|e| {
+                SendError::Retry(format!(
+                    "request to {} failed: {}",
+                    self.base,
+                    self.request_failed(&e)
+                ))
+            })?;
         let status = response.status().as_u16();
         if response.status().is_success() {
             return Ok(status);
@@ -240,6 +308,12 @@ impl StillTarget for ConnectLocal {
 /// Sorts the server's refusal into what the upload loop does about it.
 fn classify(status: u16, body: &str, camera: &str) -> SendError {
     let answer = describe(status, body);
+    if status == 404 && body.contains("\"core.validation/ROUTE_NOT_FOUND\"") {
+        return SendError::Retry(format!(
+            "the server has no snapshot API at this address ({answer}); check url: the server \
+             may serve its API on another port, such as 443"
+        ));
+    }
     match status {
         401 | 403 => SendError::Auth(format!(
             "the server {REJECTED_CREDENTIALS} ({answer}); check the token: it may have expired \
@@ -309,6 +383,7 @@ mod tests {
             token_file: None,
             interval: 15,
             insecure_http,
+            ca_file: None,
         }
     }
 
@@ -350,6 +425,52 @@ mod tests {
     }
 
     #[test]
+    fn takes_a_ca_file_for_https_only() {
+        let with_ca = |url: &str, insecure_http| Config {
+            ca_file: Some("/etc/prusa-connect-camera/local-ca.pem".into()),
+            ..config(url, insecure_http)
+        };
+        assert!(
+            with_ca("https://connect.example.org", false)
+                .validate()
+                .is_ok()
+        );
+        assert!(with_ca("http://10.0.0.36:8080", true).validate().is_err());
+    }
+
+    #[test]
+    fn loads_the_ca_file() {
+        let dir = std::env::temp_dir().join(format!("pcc-ca-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |name: &str, contents: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            let config = Config {
+                ca_file: Some(path),
+                ..config("https://connect.example.org", false)
+            };
+            ConnectLocal::new(&config, Token::for_test("pcl_test")).map(|_| ())
+        };
+        // Any base64 between the markers decodes; whether it is a usable certificate is up to
+        // the TLS library.
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        assert!(load("ok.pem", cert).is_ok());
+        let empty = load("empty.pem", "").unwrap_err();
+        assert!(
+            format!("{empty:#}").contains("holds no certificate"),
+            "{empty:#}"
+        );
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
+        assert!(load("key.pem", key).is_err());
+        let missing = Config {
+            ca_file: Some(dir.join("missing.pem")),
+            ..config("https://connect.example.org", false)
+        };
+        assert!(ConnectLocal::new(&missing, Token::for_test("pcl_test")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn checks_the_camera_name() {
         let named = |name: &str| Config {
             server_camera: name.into(),
@@ -385,6 +506,12 @@ mod tests {
             "cam",
         );
         assert!(matches!(&missing, SendError::Retry(m) if m.contains("restarting")));
+        let no_api = classify(
+            404,
+            &problem("core.validation/ROUTE_NOT_FOUND", "No operation"),
+            "cam",
+        );
+        assert!(matches!(&no_api, SendError::Retry(m) if m.contains("check url")));
         assert!(matches!(classify(415, "", "cam"), SendError::Rejected(_)));
         assert!(matches!(classify(413, "", "cam"), SendError::Rejected(_)));
         assert!(

@@ -222,6 +222,15 @@ send to several servers; `remove-local --id ID` takes one away. An `http://` ser
 `--insecure-http`, since the token then travels unencrypted, so keep that for a test server.
 [config.local.example.toml](config.local.example.toml) shows every setting.
 
+A server with a self-signed certificate, e.g. while waiting for a real one, works over https
+when the Pi trusts that certificate: `--ca-file server.pem` (for `add-local` and
+`provision-local.sh`) copies it to the Pi, and the output then trusts only that certificate.
+Fetch it with `openssl s_client -connect <server>:443 </dev/null | openssl x509 > server.pem`,
+then check its fingerprint (`openssl x509 -in server.pem -noout -fingerprint -sha256`) against
+the server's own copy. `--keep-token` changes an output's settings without replacing its token.
+Once the server has a certificate from a public authority, run `add-local` again without
+`--ca-file`.
+
 - Snapshots pause while anyone watches live view, here or in Prusa Connect. The server shows a
   pushed picture for 5 minutes (the camera's `stale` setting), so a long live session blanks the
   server's thumbnail until it ends.
