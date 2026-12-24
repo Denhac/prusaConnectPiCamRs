@@ -60,8 +60,15 @@ Pi's config. A new token gets a new fingerprint; `--fingerprint` imports one the
 already registered with. Both commands wait for each Pi's first upload, and `upgrade` restores
 the previous program if the new one fails. Run `deploy/deploy.sh --help` for every option.
 
+Signing in with an SSH key is easiest. This adds one to the `rpi` user of each Pi, asking for the
+login password once:
+
+```shell
+deploy/authorize-key.sh --key ~/.ssh/id_ed25519.pub camera-pi-1 camera-pi-2
+```
+
 Without SSH keys on the Pis, set `SSHPASS` to the login password (needs `sshpass`). sudo uses
-`PI_SUDO_PASSWORD`, or `SSHPASS` when that is unset.
+`PI_SUDO_PASSWORD`, or `SSHPASS` when that is unset, or asks.
 
 ## Install by hand
 
@@ -196,7 +203,30 @@ It adds the camera to the server, makes the bot's service account an operator of
 token, runs `add-local` (and with `--rtsp`, `rtsp`, setting the camera's live view to the Pi's
 stream), then revokes the bot's older tokens. Running it again replaces the token. Use
 `--push-url` when the Pi reaches the server at another address than your computer does, and
-`--help` for the rest. By hand, the steps are as follows.
+`--help` for the rest.
+
+For several Pis, `deploy/provision-fleet.py` runs it for each one in a list, and looks the
+printers up by name. The list is `local/fleet.toml`, which git ignores:
+
+```toml
+server = "https://connect.example.org"
+
+[[camera]]
+host = "camera-pi-1"
+printer = "MK4S Green"  # its name on the server, or its device id
+```
+
+```shell
+deploy/provision-fleet.py list      # the server's printers, and the cameras on them
+deploy/provision-fleet.py apply     # set up every Pi in the list; name some to do only those
+deploy/provision-fleet.py status    # whether each camera's pictures reach the server
+```
+
+`apply` changes nothing unless every printer exists and every Pi takes your SSH key and the sudo
+password. Run it again within a year to renew the tokens. An `[admin]` section names an
+administrator whose password is kept in a root-only file on a Pi: the script then signs in there
+and the password never leaves that Pi. Changing that administrator's password ends every camera
+token, and `apply` makes new ones. By hand, the steps are as follows.
 
 On the server, as an administrator:
 
@@ -221,6 +251,12 @@ config, and waits for the first upload. `--id` names the output (default `local`
 send to several servers; `remove-local --id ID` takes one away. An `http://` server needs
 `--insecure-http`, since the token then travels unencrypted, so keep that for a test server.
 [config.local.example.toml](config.local.example.toml) shows every setting.
+
+Once the server has a Pi's pictures, `deploy/deploy.sh remove-cloud camera-pi-1` stops sending
+them to Prusa Connect. It takes several Pis at once, turns Prusa Connect's live view off with it,
+and refuses a camera that would have nowhere left to send to. The Pi keeps its Prusa Connect token
+and fingerprint. To go back, set `cloud = true` and `live = true` in
+`/etc/prusa-connect-camera/config.toml` and restart the service.
 
 A server with a self-signed certificate, e.g. while waiting for a real one, works over https
 when the Pi trusts that certificate: `--ca-file server.pem` (for `add-local` and

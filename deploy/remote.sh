@@ -7,6 +7,7 @@
 #                                             the directory also holds output.toml, token
 #                                             unless --keep-token, and maybe ca.pem
 #   remote.sh remove-local --id ID
+#   remote.sh remove-cloud
 #   remote.sh rtsp                            the directory also holds rtsp.toml
 #   remote.sh remove-rtsp
 #   remote.sh api                             the directory also holds api.toml
@@ -74,6 +75,18 @@ if [[ -f $WATCHDOG_UNIT ]]; then cp -p "$WATCHDOG_UNIT" "$backup/watchdog-unit";
 if [[ -d $ETC ]]; then cp -a "$ETC" "$backup/etc"; fi
 if [[ -f $FINGERPRINT ]]; then cp -p "$FINGERPRINT" "$backup/fingerprint"; fi
 
+# Prints the config with Prusa Connect turned off for every camera. Its live view can't stay on
+# without it, so that line is commented out.
+config_without_cloud() {
+  awk '
+    /^[ \t]*\[/ { camera = /^[ \t]*\[\[[ \t]*camera[ \t]*\]\]/; header = camera }
+    camera && /^[ \t]*cloud[ \t]*=/ { next }
+    camera && /^[ \t]*live[ \t]*=[ \t]*true/ { print "# " $0; next }
+    { print }
+    header { print "cloud = false"; header = 0 }
+  ' "$CONFIG"
+}
+
 # Puts the settings back as they were.
 restore_settings() {
   rm -rf "$ETC"
@@ -113,10 +126,10 @@ case $mode in
     install -m 644 config.toml "$CONFIG"
     step "config installed"
     ;;
-  upgrade | add-local | remove-local | rtsp | remove-rtsp | api | remove-api)
+  upgrade | add-local | remove-local | remove-cloud | rtsp | remove-rtsp | api | remove-api)
     [[ -f $CONFIG ]] || fail "prusa-connect-camera isn't installed here yet; use install"
     ;;
-  *) fail "usage: remote.sh install|upgrade|add-local|remove-local|rtsp|remove-rtsp|api|remove-api [--fingerprint VALUE] [--id ID] [--keep-token]" ;;
+  *) fail "usage: remote.sh install|upgrade|add-local|remove-local|remove-cloud|rtsp|remove-rtsp|api|remove-api [--fingerprint VALUE] [--id ID] [--keep-token]" ;;
 esac
 case $mode in
   add-local)
@@ -140,6 +153,11 @@ case $mode in
     [[ -f $drop_in ]] || fail "there's no output $id here ($drop_in)"
     rm -f "$drop_in" "$output_credential" "$output_ca"
     step "output $id removed"
+    ;;
+  remove-cloud)
+    config_without_cloud >config.new
+    install -m 644 config.new "$CONFIG"
+    step "Prusa Connect turned off; its token stays in $CREDENTIAL"
     ;;
   rtsp)
     install -d -m 755 "$DROP_INS"

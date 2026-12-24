@@ -16,6 +16,7 @@ Usage:
   deploy/deploy.sh add-local HOST --url URL --server-camera NAME [--id ID]
                              [--token-file FILE | --keep-token] [--ca-file FILE] [--insecure-http]
   deploy/deploy.sh remove-local HOST [--id ID]
+  deploy/deploy.sh remove-cloud HOST...
   deploy/deploy.sh rtsp HOST [--listen ADDRESS:PORT]
   deploy/deploy.sh remove-rtsp HOST
   deploy/deploy.sh api HOST [--listen ADDRESS:PORT]
@@ -42,6 +43,10 @@ add-local
          from a public authority, and the next add-local removes it from the Pi.
 remove-local
          Stops sending to the server added as ID (default: local).
+remove-cloud
+         Stops sending to Prusa Connect, pictures and live view both, on Pis that send to a
+         self-hosted server too. Their Prusa Connect tokens and fingerprints stay on the
+         Pis: to go back, set cloud and live to true in config.toml and restart the service.
 rtsp     Serves the Pi's live video over RTSP at rtsp://<Pi>:8554/cam0 to anyone on a
          private network, with no password, and prints the address to give the
          prusa-connect server's camera as its stream address.
@@ -154,10 +159,10 @@ case $mode in
     [[ $output_id =~ ^[A-Za-z0-9_-]+$ ]] || die "--id may only contain letters, digits, '-' and '_'"
     ;;
   install | remove-rtsp | remove-api) ;;
-  upgrade)
-    (( ${#hosts[@]} > 0 )) || die "upgrade needs at least one host"
+  upgrade | remove-cloud)
+    (( ${#hosts[@]} > 0 )) || die "$mode needs at least one host"
     if [[ -n $token_file$name$fingerprint$url$server_camera$ca_file ]] || $live || $keep_token; then
-      die "upgrade keeps each Pi's tokens and settings; use install or add-local to change them"
+      die "$mode takes no tokens or settings; use install or add-local to change them"
     fi
     ;;
   *) usage >&2; exit 2 ;;

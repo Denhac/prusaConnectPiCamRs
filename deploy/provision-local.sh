@@ -37,6 +37,8 @@ Options:
   -h, --help
 
 The administrator's login comes from PC_ADMIN_USER and PC_ADMIN_PASSWORD, or is asked for.
+PC_ADMIN_SESSION, the token of a session that is already signed in, is used instead when set,
+and left signed in.
 SSHPASS and PI_SUDO_PASSWORD work as for deploy.sh.
 EOF
 }
@@ -100,7 +102,9 @@ command -v python3 >/dev/null || die "needs python3"
 
 user=${PC_ADMIN_USER:-}
 password=${PC_ADMIN_PASSWORD:-}
-if [[ -z $user || -z $password ]]; then
+session=${PC_ADMIN_SESSION:-}
+[[ -z $session || $session =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "PC_ADMIN_SESSION isn't a session token"
+if [[ -z $session ]] && [[ -z $user || -z $password ]]; then
   [[ -t 0 ]] || die "set PC_ADMIN_USER and PC_ADMIN_PASSWORD, or run in a terminal"
   [[ -n $user ]] || read -rp "Administrator on $server: " user
   [[ -n $password ]] || { read -rsp "Password for $user: " password; echo; }
@@ -108,6 +112,12 @@ fi
 
 work=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pcc-provision.XXXXXX")
 logged_in=false
+# curl reads the session's header from this file, so the token isn't on its command line.
+: >"$work/session"
+if [[ -n $session ]]; then
+  printf 'header = "Authorization: Bearer %s"\n' "$session" >"$work/session"
+fi
+unset session PC_ADMIN_SESSION
 cleanup() {
   if $logged_in; then
     curl -sS -m 10 "${curl_tls[@]}" -b "$work/cookies" -X POST "$server/api/v1/auth/logout" \
@@ -127,7 +137,8 @@ api() {
     printf '%s' "$body" >"$work/request"
     args+=(-H 'Content-Type: application/json' --data-binary "@$work/request")
   fi
-  curl -sS -m 30 "${curl_tls[@]}" -b "$work/cookies" -c "$work/cookies" -X "$method" "${args[@]}" \
+  curl -sS -m 30 "${curl_tls[@]}" -K "$work/session" -b "$work/cookies" -c "$work/cookies" \
+    -X "$method" "${args[@]}" \
     -o "$work/body" -w '%{http_code}' "$server$path"
 }
 
@@ -150,14 +161,16 @@ field() {
 
 echo "==> $host on $server, as camera $camera"
 
-credentials=$(USER_NAME=$user PASSWORD=$password python3 -I -c '
+if [[ ! -s $work/session ]]; then
+  credentials=$(USER_NAME=$user PASSWORD=$password python3 -I -c '
 import json, os
 print(json.dumps({"username": os.environ["USER_NAME"], "password": os.environ["PASSWORD"]}))')
-status=$(api POST /api/v1/auth/login "$credentials")
-unset credentials password
-[[ $status == 200 ]] || die "logging in failed (HTTP $status): $(problem)"
-logged_in=true
-step "logged in as $user"
+  status=$(api POST /api/v1/auth/login "$credentials")
+  unset credentials password
+  [[ $status == 200 ]] || die "logging in failed (HTTP $status): $(problem)"
+  logged_in=true
+  step "logged in as $user"
+fi
 
 # Adds the camera, or changes the one there, keeping its other settings. STREAM_URL, when
 # given, becomes its stream address.
