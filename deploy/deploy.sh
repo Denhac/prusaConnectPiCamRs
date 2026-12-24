@@ -32,9 +32,10 @@ install  Sets up a Pi with its Prusa Connect camera token and a fresh config nam
 upgrade  Replaces the program and its systemd units on Pis that are already installed.
          Their tokens, config and fingerprints are left alone.
 add-local
-         Also sends the Pi's pictures to a self-hosted prusa-connect server at URL, as
-         its camera NAME, with a token for the bot's service account (asked for unless
-         given --token-file). ID (default: local) names the output; use another to add a
+         Sends the Pi's pictures to a self-hosted prusa-connect server at URL, for a server
+         that can't reach the Pi to fetch them (provision-local.sh sets up one that can, with
+         no token). They go to its camera NAME, with a token for a service account (asked for
+         unless given --token-file). ID (default: local) names the output; use another to add a
          second server, or the same to replace one. URL must be https, unless
          --insecure-http allows http for a test server.
          --keep-token keeps the token the output ID already has on the Pi, to change
@@ -44,8 +45,8 @@ add-local
 remove-local
          Stops sending to the server added as ID (default: local).
 remove-cloud
-         Stops sending to Prusa Connect, pictures and live view both, on Pis that send to a
-         self-hosted server too. Their Prusa Connect tokens and fingerprints stay on the
+         Stops sending to Prusa Connect, pictures and live view both, on Pis whose pictures
+         a self-hosted server gets too. Their Prusa Connect tokens and fingerprints stay on the
          Pis: to go back, set cloud and live to true in config.toml and restart the service.
 rtsp     Serves the Pi's live video over RTSP at rtsp://<Pi>:8554/cam0 to anyone on a
          private network, with no password, and prints the address to give the
@@ -58,11 +59,11 @@ remove-api
          Stops serving the API.
 
 Every command builds the program first, checks each Pi has a working camera before
-copying anything, installs the program, and waits for every output to upload. It also
+copying anything, installs the program, and waits until the camera and every output work. It also
 installs the reboot watchdog, which reboots a Pi whose camera has failed in a way only a
 reboot fixes, and turns it on the first time; a Pi where it was turned off keeps it off. If the new
-version fails, the previous version and settings are put back. If it runs but an output
-can't upload, e.g. because its server is down, it stays and is listed as needing attention.
+version fails, the previous version and settings are put back. If it runs but an output or the
+camera doesn't work, e.g. because a server is down, it stays and is listed as needing attention.
 
 Options:
   --user USER          SSH user (default: rpi)

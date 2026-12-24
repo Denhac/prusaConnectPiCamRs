@@ -12,8 +12,8 @@
 #   remote.sh remove-rtsp
 #   remote.sh api                             the directory also holds api.toml
 #   remote.sh remove-api
-# Every mode also installs the program and units from the directory. Exits 0 when every output
-# uploads (or is paused), 3 when the new version runs but an output needs attention, and 1 on
+# Every mode also installs the program and units from the directory. Exits 0 when the camera and
+# every output work (or are paused), 3 when the new version runs but one needs attention, and 1 on
 # failure, after putting the previous version and settings back.
 set -euo pipefail
 
@@ -150,7 +150,10 @@ case $mode in
     step "output $id installed"
     ;;
   remove-local)
-    [[ -f $drop_in ]] || fail "there's no output $id here ($drop_in)"
+    if [[ ! -f $drop_in ]]; then
+      step "there's no output $id here, so nothing to remove"
+      exit 0
+    fi
     rm -f "$drop_in" "$output_credential" "$output_ca"
     step "output $id removed"
     ;;
@@ -219,9 +222,10 @@ service_log() {
   journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID="$(systemctl show -P InvocationID "$SERVICE")"
 }
 
-# Waits for the service to report on every output. Returns 0 when all upload or are paused,
-# 2 when a server refused credentials, 3 when an output keeps failing for another reason (its
-# server may be down), and 1 when the service stops or reports nothing in time.
+# Waits for the service to report on its camera and every output. Returns 0 when all work or are
+# paused, 2 when a server refused credentials, 3 when an output keeps failing for another reason
+# (its server may be down) or the camera sends no frames, and 1 when the service stops or reports
+# nothing in time.
 wait_healthy() {
   local code=1 log
   for (( i = 0; i < HEALTH_TIMEOUT; i++ )); do
@@ -264,17 +268,21 @@ lan_address() {
   printf '%s://%s:%s' "$scheme" "${ip:-<this Pi>}" "$(sed -n 's/^listen = ".*:\([0-9]*\)"/\1/p' "$file")"
 }
 
+show_address() {
+  if [[ $mode == rtsp ]]; then
+    step "give the prusa-connect server's camera this stream address:"
+    printf '      %s/cam0\n' "$(lan_address rtsp "$RTSP_DROP_IN")"
+  elif [[ $mode == api ]]; then
+    step "the API is at:"
+    printf '      %s/v1\n' "$(lan_address http "$API_DROP_IN")"
+  fi
+}
+
 case $status in
   0)
     step "running:"
     show_status
-    if [[ $mode == rtsp ]]; then
-      step "give the prusa-connect server's camera this stream address:"
-      printf '      %s/cam0\n' "$(lan_address rtsp "$RTSP_DROP_IN")"
-    elif [[ $mode == api ]]; then
-      step "the API is at:"
-      printf '      %s/v1\n' "$(lan_address http "$API_DROP_IN")"
-    fi
+    show_address
     exit 0
     ;;
   2)
@@ -283,8 +291,9 @@ case $status in
 that the camera isn't registered with another fingerprint"
     ;;
   3)
-    step "running, but an output can't upload yet, so the new version stays installed:"
+    step "running, but an output or the camera doesn't work yet, so the new version stays installed:"
     show_status
+    show_address
     exit 3
     ;;
 esac
@@ -299,4 +308,4 @@ if [[ -f $backup/bin ]]; then
   (( status == 0 )) && fail "the new version failed; the previous one is running again"
   fail "the new version failed, and so does the previous one"
 fi
-fail "the service didn't upload within ${HEALTH_TIMEOUT}s"
+fail "the service didn't work within ${HEALTH_TIMEOUT}s"

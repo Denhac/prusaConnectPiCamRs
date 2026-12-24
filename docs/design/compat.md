@@ -21,8 +21,12 @@ nvtkaszpir/prusa-connect-camera-script and Prusa's browser webcam app, version 0
 
 ## Self-hosted prusa-connect
 
-The code is in `src/outputs/connect_local.rs`. Tested with **0.1.0-beta.1**. Before 1.0 the
-server's API compatibility gate only reports breaking changes; it doesn't block them.
+Before 1.0 the server's API compatibility gate only reports breaking changes; it doesn't block
+them.
+
+### Stills the Pi sends (`connect-local`)
+
+The code is in `src/outputs/connect_local.rs`. Tested with **0.1.0-beta.1** to **beta.4**.
 
 | what | details |
 |---|---|
@@ -33,6 +37,18 @@ server's API compatibility gate only reports breaking changes; it doesn't block 
 | `GET /api/v1/health` | No credential. `{"status":"ok","version":"0.1.0-beta.1",…}`. Used only to log the version. |
 | Tokens | Minted with `POST /api/v1/auth/credentials` for `service_account:<name>`, scope `operate`. 90 days by default, a year at most. Revoked when the minting admin's password changes. |
 | Grants | `POST /api/v1/grants/device/<camera>` with `{"relation":"operator","subject":"service_account:<name>"}`. A camera's device id is its name. |
+
+### Stills: the server's fetch from the Pi
+
+This is what `provision-local.sh` sets up. The Pi's side is `src/outputs/api/`, and the server's is
+`adapters/camera/mjpeg` in its source, used by the `generic` camera. Tested with 0.1.0-beta.4.
+
+| what | details |
+|---|---|
+| Camera | `type: generic` with `snapshot_url` = `http://<Pi>:8555/v1/cameras/cam0/still`. It then refuses pushed stills. |
+| Request | A plain GET with no credential, only when someone asks for the camera's still, and at most every 10 s. 5 s timeout, no redirects, at most 8 MiB. |
+| Answer | 200 with a body that starts as a JPEG. The still's time is our `Last-Modified`. |
+| Failure | Anything else, such as our 503 while stills pause: the server keeps showing the last still, however old. Without one (after a server restart) it answers 502. |
 
 ### Live view: the server's RTSP client
 

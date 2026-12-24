@@ -3,7 +3,7 @@
 
   deploy/provision-fleet.py list             the server's printers, and the cameras on them
   deploy/provision-fleet.py apply [HOST...]  set up every Pi in the list, or only HOST...
-  deploy/provision-fleet.py status           whether each camera in the list sends pictures
+  deploy/provision-fleet.py status           whether the server gets each camera's pictures
 
 The list is a TOML file (--file, default local/fleet.toml, which git ignores):
 
@@ -20,20 +20,21 @@ The list is a TOML file (--file, default local/fleet.toml, which git ignores):
   password_file = "/etc/example/admin_password"
 
 apply checks the whole list first: that every printer exists, and that every Pi can be
-signed in to and takes the sudo password. Only then does it run provision-local.sh with
---rtsp for each Pi, one after another. Running it again gives every Pi a new token, which
-has to happen within a year, since the server's tokens last 365 days at most.
+signed in to and takes the sudo password. Then it runs provision-local.sh for the first Pi, and
+once that has worked, for all the others at the same time. The server fetches the pictures from
+the Pis, which hold no token, so nothing expires. Run it again when a Pi's LAN address or its
+printer changes.
 
 With [admin], root on that Pi signs in with the password there, and only the session comes
 back: the password never leaves the Pi. Without it, the administrator's login comes from
 PC_ADMIN_USER and PC_ADMIN_PASSWORD, or is asked for. The session is signed out at the end.
-Changing that administrator's password later revokes every token made here; run apply again.
 
 sudo on the Pis uses PI_SUDO_PASSWORD, or SSHPASS if that is unset, or asks once. Questions
 are asked in the terminal, or without one through the program SSH_ASKPASS names.
 """
 
 import argparse
+import concurrent.futures
 import datetime
 import email.utils
 import getpass
@@ -53,6 +54,8 @@ import urllib.request
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SSH_USER = "rpi"  # as provision-local.sh and deploy.sh sign in
 SESSION_COOKIE = "pcl_session"
+# The server keeps showing the last still it got from a Pi that stopped answering.
+OLD_STILL = 5 * 60  # seconds
 
 # Runs as root on the [admin] Pi: SERVER USER PASSWORD_FILE. Prints the session's token, and on
 # failure only the status or the kind of error, never anything that could hold the password.
@@ -296,11 +299,12 @@ def show_status(server, wanted):
             good = False
             continue
         age = server.picture_age(entry["name"])
-        good = good and age is not None
+        old = age is not None and age > OLD_STILL
+        good = good and age is not None and not old
         rows.append((
             entry["name"],
             names.get(camera.get("device_id"), "none"),
-            "none" if age is None else f"{age}s old",
+            "none" if age is None else f"{age // 60} min old: TOO OLD" if old else f"{age}s old",
             "yes" if camera.get("watch") else "no",
         ))
     table(rows)
@@ -332,15 +336,32 @@ def apply(server, wanted, sudo):
     }
     # deploy.sh would sign in with SSHPASS in place of the key that was just checked.
     environment.pop("SSHPASS", None)
-    failed = []
-    for entry in wanted:
-        print(flush=True)
+
+    def provision(entry):
         command = [
             REPO / "deploy/provision-local.sh", entry["host"], "--server", server.url,
-            "--camera", entry["name"], "--printer", entry["found"]["id"], "--rtsp",
+            "--camera", entry["name"], "--printer", entry["found"]["id"],
         ]
-        if subprocess.run(command, env=environment, stdin=subprocess.DEVNULL).returncode != 0:
-            failed.append(entry["host"])
+        result = subprocess.run(
+            command, env=environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        return entry["host"], result
+
+    # The first Pi alone, so a mistake that would break them all breaks one.
+    first, *others = wanted
+    host, result = provision(first)
+    print(f"\n{result.stdout}", end="", flush=True)
+    if result.returncode != 0:
+        untouched = ", ".join(e["host"] for e in others)
+        die(f"{host} failed" + (f"; these were left alone: {untouched}" if others else ""))
+    failed = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for work in concurrent.futures.as_completed(pool.submit(provision, e) for e in others):
+            host, result = work.result()
+            print(f"\n{result.stdout}", end="", flush=True)
+            if result.returncode != 0:
+                failed.append(host)
     return failed
 
 
@@ -380,7 +401,8 @@ def main():
         if failed:
             die(f"failed: {', '.join(failed)}; see their output above")
         if not good:
-            die("not every camera has a picture on the server")
+            die("the server has no recent picture from every camera. Someone watching live view "
+                "pauses the stills; otherwise look at prusa-connect-camera status on the Pi")
 
 
 if __name__ == "__main__":

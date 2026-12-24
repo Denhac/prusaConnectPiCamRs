@@ -67,11 +67,12 @@ enum Command {
         #[command(subcommand)]
         action: FingerprintAction,
     },
-    /// Show what each output of the running service is doing. Exits 0 when all are uploading
-    /// or paused, 2 when a server refused credentials, 3 when an output keeps failing for
-    /// another reason, 4 while one is still starting, and 1 when there is no status to read.
+    /// Show what each camera and output of the running service is doing. Exits 0 when the cameras
+    /// send frames and every output works or is paused, 2 when a server refused credentials, 3
+    /// when an output keeps failing for another reason or a camera sends no frames, 4 while one
+    /// is still starting, and 1 when there is no status to read.
     Status {
-        /// Wait up to this many seconds for every output to upload, or for a refusal.
+        /// Wait up to this many seconds for everything to work, or for a refusal.
         #[arg(long, default_value_t = 0)]
         wait: u64,
         /// The status file the service writes.
@@ -212,8 +213,8 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// Prints the service's status file, after waiting up to `wait` for every output to upload or for
-/// a refusal, and returns the exit code that sums it up.
+/// Prints the service's status file, after waiting up to `wait` for everything to work or for a
+/// refusal, and returns the exit code that sums it up.
 fn show_status(file: &Path, wait: Duration, quiet: bool) -> u8 {
     let deadline = Instant::now() + wait;
     let (report, code) = loop {

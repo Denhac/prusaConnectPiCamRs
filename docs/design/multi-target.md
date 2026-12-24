@@ -155,7 +155,8 @@ The phase 3 live test on xl (2026-11-22) worked:
   - `add-local`, optionally `rtsp` plus the camera's `stream_url`
   - revokes older tokens of the same name once the new one uploads
 
-  Tested twice on xl's server; the second run revoked the first run's token.
+  Tested twice on xl's server; the second run revoked the first run's token. Replaced on
+  2026-12-24 by pulling, without tokens (see "Alternatives considered").
 
 **Already there before this work:** when the service stops, the program exits without
 waiting for `rpicam-vid`, and systemd SIGKILLs it (seen on 2026-11-08 as well).
@@ -229,9 +230,8 @@ server, so the same command has to run again each year to renew them.
    certbot is on:
 
    ```shell
-   deploy/provision-local.sh camera-pi-<n> --server http://connect-pi:8080 \
-     --push-url http://<server's LAN name>:8080 --insecure-http \
-     --rtsp --printer <device id>
+   deploy/provision-local.sh camera-pi-<n> --server https://connect.example.org \
+     --printer <device id>
    ```
 
 **Not done yet:**
@@ -694,9 +694,17 @@ headers, statuses, protocol messages) and the version it was tested against.
   - we'd still need an RTSP client and a depacketiser
 
   It stays an option for stills during live view.
-- **The server pulls stills (`snapshot_url`).** The generic camera passes only a bare URL,
-  which allows Basic auth in the URL and a certificate that verifies, and nothing else.
-  Pushing keeps the credential on the Pi.
+- **The server pulls stills (`snapshot_url`).** Turned down at first: the generic camera passes
+  only a bare URL, so the Pi's API couldn't have had bearer tokens. **Chosen on 2026-12-24**,
+  since the API shipped without a password (Phase 5):
+  - Pushing needs a token on each Pi. The server ends it after 365 days at most, and when the
+    admin who minted it changes their password.
+  - Pulling needs none, and live view was already pulled.
+  - The cost: a Pi that stops answering leaves its last still up, where a pushed one goes stale
+    after 5 minutes. `provision-fleet.py status` flags it.
+
+  `provision-local.sh` now sets up pulling. Pushing (`connect-local`) stays for a server that
+  can't reach the Pi.
 - **One fixed live profile, plus an SD cap for relayed viewers.** It's simpler than caps, but
   ignores a viewer who picked SD for their own bandwidth. The caps rules above keep restarts
   just as rare.

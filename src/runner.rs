@@ -99,6 +99,9 @@ fn spawn(uploader: Uploader) -> Result<Worker> {
     })
 }
 
+/// How often at least the cameras' states are reported and every part is checked.
+const MAX_TICK: Duration = Duration::from_secs(5);
+
 /// How long rpicam-vid may take to exit when the program stops.
 const CAMERA_SHUTDOWN: Duration = Duration::from_secs(3);
 
@@ -180,10 +183,12 @@ pub fn run(config: &Config) -> Result<()> {
         cameras,
     };
 
-    let _ = sd_notify::notify(&[NotifyState::Ready]);
+    // Before Ready, so `status` never sees the outputs without the cameras they depend on.
     report_cameras(&running, &status);
+    let _ = sd_notify::notify(&[NotifyState::Ready]);
     let watchdog = sd_notify::watchdog_enabled();
-    let tick = watchdog.map_or(Duration::from_secs(10), |timeout| timeout / 2);
+    // Often enough that `status` soon shows a camera's first frame.
+    let tick = watchdog.map_or(MAX_TICK, |timeout| (timeout / 2).min(MAX_TICK));
     loop {
         match stop.recv_timeout(tick) {
             Ok(()) => {
@@ -281,6 +286,13 @@ pub fn test(config: &Config, camera: &CameraConfig) -> Result<()> {
                 failed += 1;
             }
         }
+    }
+    if outputs.stills.is_empty() {
+        println!(
+            "Captured a {} byte snapshot. {} uploads nowhere; its pictures are fetched from here.",
+            jpeg.len(),
+            camera.id
+        );
     }
     ensure!(failed == 0, "{failed} upload(s) failed");
     Ok(())

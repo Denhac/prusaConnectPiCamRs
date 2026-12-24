@@ -61,7 +61,7 @@ pub struct CameraConfig {
     /// Camera name shown in Prusa Connect, set on startup when present.
     pub name: Option<String>,
     /// Upload to Prusa Connect (connect.prusa3d.com), configured by the settings below. Off for a
-    /// camera that only feeds its other outputs.
+    /// camera that only feeds its other outputs, or whose pictures are only fetched from here.
     #[serde(default = "default_true")]
     pub cloud: bool,
     /// Seconds between uploads to Prusa Connect.
@@ -214,9 +214,12 @@ impl Config {
             );
             ensure!(ids.insert(id), "camera id {id:?} is used more than once");
             ensure!(
-                camera.cloud || self.outputs_for(id).next().is_some(),
-                "camera {id}: cloud = false and no [[output]] uses it, so it has nowhere to send \
-                 pictures"
+                camera.cloud
+                    || self.outputs_for(id).next().is_some()
+                    || self.rtsp.is_some()
+                    || self.api.is_some(),
+                "camera {id}: cloud = false, no [[output]] uses it, and neither [rtsp] nor [api] \
+                 serves it, so nothing gets its pictures"
             );
             ensure!(
                 camera.cloud || !camera.live,
@@ -541,10 +544,14 @@ mod tests {
 
     #[test]
     fn checks_outputs() {
-        // A camera may leave Prusa Connect out, but then needs another output.
+        // A camera may leave Prusa Connect out, but then needs another output, or to be served.
         let local_only = ONE_CAMERA.replace("id = \"cam0\"", "id = \"cam0\"\ncloud = false");
         assert!(load_with(&local_only, &[("local.toml", LOCAL)]).is_ok());
         assert!(load_with(&local_only, &[]).is_err());
+        let api = "[api]\nlisten = \"0.0.0.0:8555\"\n";
+        assert!(load_with(&local_only, &[("api.toml", api)]).is_ok());
+        let rtsp = "[rtsp]\nlisten = \"0.0.0.0:8554\"\n";
+        assert!(load_with(&local_only, &[("rtsp.toml", rtsp)]).is_ok());
         // Live view in Prusa Connect needs Prusa Connect.
         let live = local_only.replace("cloud = false", "cloud = false\nlive = true");
         assert!(load_with(&live, &[("local.toml", LOCAL)]).is_err());

@@ -1,8 +1,8 @@
 # prusaConnectCamera
 
 Uploads snapshots from Raspberry Pi cameras to [Prusa Connect](https://connect.prusa3d.com),
-so a printer without its own camera gets one in the Connect dashboard. It can send them to a
-[self-hosted prusa-connect server](#self-hosted-prusa-connect) at the same time.
+so a printer without its own camera gets one in the Connect dashboard. A
+[self-hosted prusa-connect server](#self-hosted-prusa-connect) can show them too, or instead.
 
 It runs as one small service per Pi. It keeps `rpicam-vid` streaming at a low frame rate and
 uploads the newest frame every 15 seconds. Because the camera stays running, exposure and white
@@ -188,22 +188,23 @@ someone watches. Snapshots pause during that time and resume afterwards.
 
 ## Self-hosted prusa-connect
 
-The same camera can also send its snapshots to a self-hosted
-[prusa-connect](https://github.com/prusa3d/prusa-connect) server, at the same time as Prusa
-Connect or instead of it. Tested with prusa-connect 0.1.0-beta.1, which is a beta whose API may
-still change; [docs/design/compat.md](docs/design/compat.md) lists what this relies on.
+A self-hosted [prusa-connect](https://github.com/prusa3d/prusa-connect) server can show the same
+camera, at the same time as Prusa Connect or instead of it. The server fetches the stills and live
+view from the Pi over the LAN, so the Pi holds no token and nothing expires. Tested with
+prusa-connect 0.1.0-beta.4, which is a beta whose API may still change;
+[docs/design/compat.md](docs/design/compat.md) lists what this relies on.
 
-`deploy/provision-local.sh` does all of it in one command, logged in as an administrator:
+`deploy/provision-local.sh` sets it up in one command, logged in as an administrator:
 
 ```shell
-deploy/provision-local.sh camera-pi-1 --server https://connect.example.org --rtsp --printer <device id>
+deploy/provision-local.sh camera-pi-1 --server https://connect.example.org --printer <device id>
 ```
 
-It adds the camera to the server, makes the bot's service account an operator of it, mints a
-token, runs `add-local` (and with `--rtsp`, `rtsp`, setting the camera's live view to the Pi's
-stream), then revokes the bot's older tokens. Running it again replaces the token. Use
-`--push-url` when the Pi reaches the server at another address than your computer does, and
-`--help` for the rest.
+It turns on [the Pi's camera API](#the-pis-camera-api) and
+[RTSP](#live-view-on-the-self-hosted-server-rtsp), adds the camera to the server with their
+addresses, and checks that the server fetches a still. If it can't, the camera's earlier settings
+are put back. On a Pi that used to send its stills to the server, it then removes that output and
+revokes its token.
 
 For several Pis, `deploy/provision-fleet.py` runs it for each one in a list, and looks the
 printers up by name. The list is `local/fleet.toml`, which git ignores:
@@ -219,16 +220,31 @@ printer = "MK4S Green"  # its name on the server, or its device id
 ```shell
 deploy/provision-fleet.py list      # the server's printers, and the cameras on them
 deploy/provision-fleet.py apply     # set up every Pi in the list; name some to do only those
-deploy/provision-fleet.py status    # whether each camera's pictures reach the server
+deploy/provision-fleet.py status    # whether the server gets each camera's pictures
 ```
 
 `apply` changes nothing unless every printer exists and every Pi takes your SSH key and the sudo
-password. Run it again within a year to renew the tokens. An `[admin]` section names an
-administrator whose password is kept in a root-only file on a Pi: the script then signs in there
-and the password never leaves that Pi. Changing that administrator's password ends every camera
-token, and `apply` makes new ones. By hand, the steps are as follows.
+password. An `[admin]` section names an administrator whose password is kept in a root-only file
+on a Pi: the script then signs in there, and the password never leaves that Pi.
 
-On the server, as an administrator:
+- **Keep each Pi's LAN address fixed** on the router. The server uses the address, so run `apply`
+  (or `provision-local.sh`) again if it changes.
+- **Anyone on the LAN can fetch the pictures** from the Pi, as with live view: there is no
+  password, and they aren't encrypted. Only private networks may connect.
+- **Stills pause while anyone watches live view.** The server shows the last one until then.
+- **When a Pi stops answering,** the server also keeps showing its last still.
+  `provision-fleet.py status` points out stills that are too old.
+
+To stop sending to Prusa Connect once the server has the camera, run
+`deploy/deploy.sh remove-cloud camera-pi-1`. It takes several Pis at once, turns Prusa Connect's
+live view off with it, and refuses a camera whose pictures nothing would get. The Pi keeps its
+Prusa Connect token and fingerprint. To go back, set `cloud = true` and `live = true` in
+`/etc/prusa-connect-camera/config.toml` and restart the service.
+
+### When the server can't reach the Pi
+
+The Pi can send its stills to the server instead. That takes a token, which the server ends after a
+year at most. On the server, as an administrator:
 
 1. Add the camera as a **generic** camera with no snapshot address, on its printer's Cameras tab
    or with `PUT /api/v1/cameras/<name>`.
@@ -252,24 +268,16 @@ send to several servers; `remove-local --id ID` takes one away. An `http://` ser
 `--insecure-http`, since the token then travels unencrypted, so keep that for a test server.
 [config.local.example.toml](config.local.example.toml) shows every setting.
 
-Once the server has a Pi's pictures, `deploy/deploy.sh remove-cloud camera-pi-1` stops sending
-them to Prusa Connect. It takes several Pis at once, turns Prusa Connect's live view off with it,
-and refuses a camera that would have nowhere left to send to. The Pi keeps its Prusa Connect token
-and fingerprint. To go back, set `cloud = true` and `live = true` in
-`/etc/prusa-connect-camera/config.toml` and restart the service.
-
 A server with a self-signed certificate, e.g. while waiting for a real one, works over https
-when the Pi trusts that certificate: `--ca-file server.pem` (for `add-local` and
-`provision-local.sh`) copies it to the Pi, and the output then trusts only that certificate.
-Fetch it with `openssl s_client -connect <server>:443 </dev/null | openssl x509 > server.pem`,
-then check its fingerprint (`openssl x509 -in server.pem -noout -fingerprint -sha256`) against
-the server's own copy. `--keep-token` changes an output's settings without replacing its token.
-Once the server has a certificate from a public authority, run `add-local` again without
-`--ca-file`.
+when the Pi trusts that certificate: `--ca-file server.pem` copies it to the Pi, and the output
+then trusts only that certificate. Fetch it with
+`openssl s_client -connect <server>:443 </dev/null | openssl x509 > server.pem`, then check its
+fingerprint (`openssl x509 -in server.pem -noout -fingerprint -sha256`) against the server's own
+copy. `--keep-token` changes an output's settings without replacing its token. Once the server has
+a certificate from a public authority, run `add-local` again without `--ca-file`.
 
-- Snapshots pause while anyone watches live view, here or in Prusa Connect. The server shows a
-  pushed picture for 5 minutes (the camera's `stale` setting), so a long live session blanks the
-  server's thumbnail until it ends.
+- The server shows a picture sent to it for 5 minutes (the camera's `stale` setting), so a long
+  live session blanks the thumbnail until it ends.
 - Pictures go over the LAN, never over Tailscale: `add-local` refuses a Tailscale address, and the
   program warns if the server's name resolves to one.
 
@@ -281,9 +289,9 @@ The server plays a camera's live view from an RTSP stream. The Pi serves one:
 deploy/deploy.sh rtsp camera-pi-1
 ```
 
-It prints the stream address, for example `rtsp://10.0.0.174:8554/cam0`. On the server, set
-that as the camera's **stream address** (`stream_url`). The server connects only while someone
-watches. VLC, mpv or ffmpeg can play the same address.
+`provision-local.sh` does this and gives the server the address. By hand, set the address it
+prints, for example `rtsp://10.0.0.174:8554/cam0`, as the camera's **stream address**
+(`stream_url`) on the server. The server connects only while someone watches. VLC, mpv or ffmpeg can play the same address.
 
 - One encoder serves every viewer at once: the server's, Prusa Connect's (up to two), and any
   other RTSP client such as VLC or ffmpeg. It runs at the lowest quality any of them asked for,

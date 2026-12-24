@@ -13,8 +13,8 @@ each line of output labelled with its host, then lists the Pis that need a reboo
 whose kernel, firmware or other boot files changed.
 
 Options:
-  --reboot     Reboot the Pis that need it, then wait for them to come back and upload a
-               snapshot
+  --reboot     Reboot the Pis that need it, then wait for them to come back with the camera and
+               its outputs working
   --user USER  SSH user (default: rpi)
   -h, --help
 
@@ -144,11 +144,10 @@ upgrade_host() {
   echo "$status" >"$work/$host.status"
 }
 
-# Waits up to 5 minutes for HOST to come back from its reboot and upload a snapshot, then
-# writes 0 to $work/HOST.back if both happened. The service logs its first upload, or that it
-# is pausing uploads while the printer is unreachable.
+# Waits up to 5 minutes for HOST to come back from its reboot and its camera service to work, then
+# writes 0 to $work/HOST.back if both happened.
 await_reboot() {
-  local host=$1 deadline=$((SECONDS + 300)) id="" log=""
+  local host=$1 deadline=$((SECONDS + 300)) id=""
   # The connection to the old boot closes as the Pi shuts down; don't wait for it.
   ssh "${ssh_opts[@]}" -O exit "$user@$host" 2>/dev/null || true
   echo 1 >"$work/$host.back"
@@ -162,15 +161,15 @@ await_reboot() {
     id=$(remote "$host" cat /proc/sys/kernel/random/boot_id </dev/null 2>/dev/null) || id=""
   done
   echo "back up, running kernel $(remote "$host" uname -r </dev/null)"
-  until grep -qE 'uploading every|pausing uploads' <<<"$log"; do
+  until remote "$host" prusa-connect-camera status --quiet </dev/null 2>/dev/null; do
     if (( SECONDS > deadline )); then
-      echo "camera service: $(remote "$host" systemctl is-active prusa-connect-camera </dev/null), no upload since the reboot"
+      echo "camera service: $(remote "$host" systemctl is-active prusa-connect-camera </dev/null), not working since the reboot:"
+      remote "$host" prusa-connect-camera status </dev/null || true
       return
     fi
     sleep 5
-    log=$(remote_root "$host" "journalctl -b -u prusa-connect-camera -o cat --no-pager" 2>/dev/null) || log=""
   done
-  echo "camera service: $(grep -m1 -oE '(uploading every|pausing uploads).*' <<<"$log")"
+  echo "camera service: working"
   echo 0 >"$work/$host.back"
 }
 

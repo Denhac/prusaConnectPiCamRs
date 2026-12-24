@@ -17,15 +17,17 @@ const FILE_NAME: &str = "status.json";
 
 /// The exit codes of `status`, which the deploy scripts act on.
 pub mod exit {
-    /// Every output is uploading, or paused for a reason that needs nothing done.
+    /// Every camera sends frames, and every output works or is paused for a reason that needs
+    /// nothing done.
     pub const OK: u8 = 0;
     /// There is no status to read: the service isn't running, or is an older version.
     pub const UNKNOWN: u8 = 1;
     /// A server refused an output's credentials.
     pub const AUTH: u8 = 2;
-    /// An output keeps failing for another reason, e.g. its server is down.
+    /// An output keeps failing for another reason, e.g. its server is down, or a camera sends no
+    /// frames.
     pub const RETRYING: u8 = 3;
-    /// An output hasn't finished its first attempt.
+    /// An output hasn't finished its first attempt, or a camera hasn't sent its first frame.
     pub const STARTING: u8 = 4;
 }
 
@@ -81,14 +83,20 @@ pub struct Report {
 }
 
 impl Report {
-    /// The exit code `status` answers with: the worst state among the outputs.
+    /// The exit code `status` answers with: the worst state among the outputs and cameras. The
+    /// cameras count because a Pi that only serves pictures (RTSP, the API) has no upload to show
+    /// that there are any.
     pub fn verdict(&self) -> u8 {
         let any = |state| self.outputs.values().any(|o| o.state == state);
-        if self.outputs.is_empty() || any(State::Starting) {
+        let camera = |state| self.cameras.values().any(|c| c.state == state);
+        if self.outputs.is_empty() || any(State::Starting) || camera(CameraState::Starting) {
             exit::STARTING
         } else if any(State::Auth) {
             exit::AUTH
-        } else if any(State::Retrying) {
+        } else if any(State::Retrying)
+            || camera(CameraState::NoFrames)
+            || camera(CameraState::Stuck)
+        {
             exit::RETRYING
         } else {
             exit::OK
@@ -257,6 +265,24 @@ mod tests {
         assert_eq!(report(&[Ok, Retrying]).verdict(), exit::RETRYING);
         assert_eq!(report(&[Retrying, Auth]).verdict(), exit::AUTH);
         assert_eq!(report(&[Auth, Starting]).verdict(), exit::STARTING);
+    }
+
+    #[test]
+    fn a_camera_without_frames_is_not_ok() {
+        let with_camera = |state| {
+            let mut report = report(&[State::Ok]);
+            let camera = CameraStatus {
+                state,
+                message: String::new(),
+                since: 0,
+            };
+            report.cameras.insert("cam0".into(), camera);
+            report.verdict()
+        };
+        assert_eq!(with_camera(CameraState::Ok), exit::OK);
+        assert_eq!(with_camera(CameraState::Starting), exit::STARTING);
+        assert_eq!(with_camera(CameraState::NoFrames), exit::RETRYING);
+        assert_eq!(with_camera(CameraState::Stuck), exit::RETRYING);
     }
 
     #[test]
